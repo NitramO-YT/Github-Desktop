@@ -12,6 +12,8 @@ import { ipcRenderer } from 'electron'
 import { act } from 'react-dom/test-utils'
 
 import { Account } from '../../../src/models/account'
+import { setupEmptyRepository } from '../../helpers/repositories'
+import { git } from '../../../src/lib/git'
 import { CommitMode } from '../../../src/models/commit-mode'
 import { ICopilotAssistedCommitRequest } from '../../../src/models/copilot-assisted-commit'
 import { DefaultCommitMessage } from '../../../src/models/commit-message'
@@ -71,7 +73,7 @@ type CommitMessageTestInstance = {
   ) => Promise<void>
 }
 
-function createAccount() {
+function createAccount(features?: ReadonlyArray<string>) {
   return new Account(
     'mona',
     'https://api.github.com',
@@ -82,7 +84,8 @@ function createAccount() {
     'Mona Lisa',
     'free',
     'https://copilot-proxy.githubusercontent.com',
-    true
+    true,
+    features
   )
 }
 
@@ -156,6 +159,7 @@ function createProps(
     onCancelGenerateCommitMessage: () => {},
     onCommitMessageFocusSet: () => {},
     onRefreshAuthor: () => {},
+    onUpdateCommitEmail: async () => {},
     onShowPopup: () => {},
     onShowFoldout: () => {},
     onCommitSpellcheckEnabledChanged: () => {},
@@ -218,6 +222,95 @@ afterEach(() => {
 })
 
 describe('CommitMessage', () => {
+  it('checks managed email attribution and updates the account rather than suggesting Git configuration', async () => {
+    const account = createAccount()
+    const original = createRepository()
+    const repository = new Repository(
+      original.path,
+      original.id,
+      original.gitHubRepository,
+      false,
+      null,
+      {},
+      false,
+      undefined,
+      undefined,
+      account.login
+    )
+    let updatedEmail = ''
+    let popup: Popup | undefined
+    const initial = createProps({
+      repository,
+      repositoryAccount: account,
+      commitIdentityMode: 'desktop',
+      commitAuthor: new CommitIdentity(
+        'Custom name',
+        'custom@example.com',
+        new Date()
+      ),
+      onUpdateCommitEmail: async email => {
+        updatedEmail = email
+      },
+      onShowPopup: value => {
+        popup = value
+      },
+    })
+    const view = render(<CommitMessage {...initial} />)
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Commit may be misattributed. View warning.',
+      })
+    )
+    assert.ok(screen.getByText(/account's managed commit identity/))
+    fireEvent.click(screen.getByRole('button', { name: /Update [Ee]mail/ }))
+    await waitFor(() =>
+      assert.strictEqual(updatedEmail, '1+mona@users.noreply.github.com')
+    )
+
+    view.rerender(
+      <CommitMessage {...initial} repositoryAccount={null} accounts={[]} />
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'View commit author information' })
+    )
+    assert.ok(screen.getByText(/Sign in to check whether this email/))
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: __DARWIN__ ? 'Edit Account Identity' : 'Edit account identity',
+      })
+    )
+    assert.strictEqual(popup?.type, PopupType.Preferences)
+  })
+
+  it('keeps Git attribution controls for unassigned repositories in managed mode', async t => {
+    const repository = await setupEmptyRepository(t)
+    await git(
+      ['config', '--local', 'user.email', 'git@example.com'],
+      repository.path,
+      'setLocalEmail'
+    )
+    render(
+      <CommitMessage
+        {...createProps({
+          repository,
+          commitIdentityMode: 'desktop',
+          commitAuthor: new CommitIdentity(
+            'Git name',
+            'git@example.com',
+            new Date()
+          ),
+        })}
+      />
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'View commit author information' })
+    )
+    await waitFor(() =>
+      assert.ok(screen.getByText(/update your local git configuration/))
+    )
+    assert.equal(screen.queryByText(/assigned account/), null)
+  })
+
   it('offers the generation button and menu without rollout flags when Desktop entitlement is enabled', () => {
     const component = new CommitMessage(
       createProps({ isGeneratingCommitMessage: false })
@@ -456,6 +549,35 @@ describe('CommitMessage', () => {
       fireEvent.click(screen.getByText('Commit', { selector: '.option-title' }))
     }
 
+    it('reports real choices, not restored modes, no-op selection, rerenders or busy input', () => {
+      let opened = 0
+      const switches: CommitMode[] = []
+      const { rerender } = renderWithCommitModes({
+        commitMode: 'copilot',
+        onCommitModeDropdownOpened: () => opened++,
+        onCommitModeChanged: mode => switches.push(mode),
+      })
+      assert.strictEqual(opened, 0)
+      assert.deepStrictEqual(switches, [])
+      switchToCopilotMode()
+      assert.strictEqual(opened, 1)
+      assert.deepStrictEqual(switches, [])
+      rerender({ commitMode: 'manual' })
+      assert.deepStrictEqual(switches, [])
+      const button = screen.getByRole('button', {
+        name: 'Choose how to commit',
+      })
+      fireEvent.keyDown(button, { key: 'ArrowUp' })
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Enter' })
+      assert.strictEqual(opened, 2)
+      assert.deepStrictEqual(switches, ['copilot'])
+      rerender({ commitMode: 'copilot', isCommitting: true })
+      fireEvent.click(button)
+      fireEvent.keyDown(button, { key: 'ArrowDown' })
+      assert.strictEqual(opened, 2)
+      assert.deepStrictEqual(switches, ['copilot'])
+    })
+
     it('does not offer commit modes when Copilot-assisted commits are unavailable', () => {
       storeCommitMode(createMountableRepository(), 'copilot')
       const { requests, props } = renderWithCommitModes({
@@ -471,30 +593,18 @@ describe('CommitMessage', () => {
       assert.strictEqual(requests.length, 0)
     })
 
-    it('offers assisted commit modes for an opted-in account without preview features', () => {
-      const account = createAccount()
+    it('offers assisted commit modes for a production account in the rollout', t => {
+      const previousChannel = __RELEASE_CHANNEL__
+      Object.assign(globalThis, { __RELEASE_CHANNEL__: 'production' })
+      t.after(() => {
+        Object.assign(globalThis, { __RELEASE_CHANNEL__: previousChannel })
+      })
       const { rerender } = renderWithCommitModes()
       delete process.env[PreviewFeaturesEnv]
       rerender({
-        accounts: [
-          new Account(
-            account.login,
-            account.endpoint,
-            account.token,
-            account.emails,
-            account.avatarURL,
-            account.id,
-            account.name,
-            account.plan,
-            account.copilotEndpoint,
-            true,
-            ['desktop_copilot_assisted_commits']
-          ),
-        ],
+        accounts: [createAccount(['desktop_copilot_assisted_commits'])],
       })
       assert.ok(screen.getByRole('button', { name: 'Choose how to commit' }))
-      switchToCopilotMode()
-      assert.ok(screen.getByText('Let Copilot write your commits'))
     })
 
     it('does not offer commit modes when the feature is disabled', () => {
@@ -774,11 +884,14 @@ describe('CommitMessage', () => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Choose how to commit' })
       )
-      assert.strictEqual(
-        screen
-          .getByRole('menuitemradio', { name: /Commit with Copilot/ })
-          .getAttribute('aria-checked'),
-        'true'
+      const copilotModeOption = screen.getByRole('menuitemradio', {
+        name: /Commit with Copilot/,
+      })
+      assert.strictEqual(copilotModeOption.getAttribute('aria-checked'), 'true')
+      assert.ok(
+        screen.getByText(
+          'Copilot groups the selected changes into one or more commits and writes a message for each.'
+        )
       )
 
       fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })

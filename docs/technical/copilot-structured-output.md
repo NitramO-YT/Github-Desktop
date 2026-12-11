@@ -13,7 +13,7 @@ Schemas live beside each feature's response contract:
 
 | Feature | Schema | Model output |
 | --- | --- | --- |
-| Assisted commits | `CopilotAssistedCommitResponseSchema` | `{"result": <plan, uncertain-boundaries, or unsafe>}` |
+| Assisted commits | `CopilotAssistedCommitResponseSchema` | `{"result": <plan or uncertain-boundaries>}` |
 | Commit messages | `CopilotCommitMessageResponseSchema` | `{"title": "...", "description": "..."}` |
 | Conflicts | `CopilotConflictResolutionResponseSchema` | `{"resolutions": [...], "summary": "... or null", "references": [...]}` |
 
@@ -25,12 +25,21 @@ schema, references, string constraints or array-count constraints are needed.
 Provider budgets and model capabilities can impose further limits.
 
 OpenAI strict mode cannot directly express the old assisted root union or
-omitted optional fields. The model-facing assisted envelope puts the outcome
-union under `result`; descriptions are strings, with `""` representing no body.
-`parseCopilotAssistedCommitStructuredResponse` accepts only this explicit bare
-JSON envelope, checks its size and fields, then delegates to the existing
-`validateCopilotAssistedCommitResponse`. The backend-independent bare-outcome
-parser and application types remain available unchanged. No arbitrary JSON
+omitted optional fields, and Anthropic's constrained-decoding grammar can
+degrade on nested `anyOf` object branches (causing `claude-sonnet-5` to emit
+minimal placeholder stubs or empty commit plans). The model-facing assisted
+envelope therefore uses a single flat object under `result` (`kind`,
+`snapshotId`, `commits`, `title`, `description`) with no `anyOf` union: `plan`
+sets top-level `title` and `description` to `""`, and `uncertain-boundaries`
+sets `commits` to `[]`. Each commit object includes `changeIds`,
+`partialChanges` (with integer `from`/`to` line ranges normalized to
+`start`/`end`), `title`, and `description` (with `""` representing no body). `parseCopilotAssistedCommitStructuredResponse` accepts only this explicit
+bare JSON envelope, checks its size and branch fields, strips unused branch
+fields, then delegates to the existing `validateCopilotAssistedCommitResponse`. The backend-independent bare-outcome
+parser and application types expose those same two outcomes. A plan may contain
+one or multiple commits; uncertainty supplies one whole-selection message.
+There is no model-selected refusal outcome. Unsupported outcomes are invalid
+responses, not an instruction to bypass Git validation. No arbitrary JSON
 extraction, Markdown removal or output repair is added.
 
 Ordinary generation also requests an empty string for no body. Its parser
@@ -88,9 +97,10 @@ and no generic JSON retry.
 
 ## Verification and limitations
 
-`copilot-assisted-commit-sdk-test.ts` exercises SDK `1.0.27-preview.1` and its
-bundled runtime `1.0.104-1` using model ID `synthetic-model`, a loopback-only BYOK
-base URL `http://127.0.0.1:1`, and SDK `CopilotRequestHandler` interception.
+`copilot-assisted-commit-sdk-test.ts` exercises the Copilot SDK pinned in
+[`app/package.json`](../../app/package.json) and its bundled runtime. The test
+uses model ID `synthetic-model`, a loopback-only BYOK base URL
+`http://127.0.0.1:1`, and SDK `CopilotRequestHandler` interception.
 Only synthetic prompts, changes and instructions are used; no model provider is
 contacted. All three production paths exercise OpenAI Chat Completions
 (`response_format.json_schema`), OpenAI Responses (`text.format`) and native

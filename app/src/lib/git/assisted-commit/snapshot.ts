@@ -31,6 +31,7 @@ import {
 } from '../../../models/diff'
 import { DiffParser } from '../../diff-parser'
 import { git } from '../core'
+import { getLocalGitEnvironment } from '../execution-environment'
 import {
   AssistedCommitError,
   checkAssistedCommitCancellation,
@@ -59,12 +60,16 @@ import {
 } from './git'
 import {
   disposedSnapshots,
+  FrozenHunkLine,
   IAssistedCommitData,
   IFrozenFile,
   ITreeEntry,
   snapshots,
 } from './state'
-import { IAssistedCommitOperationOptions } from './progress'
+import {
+  IAssistedCommitOperationOptions,
+  notifyAssistedCommitRecovery,
+} from './progress'
 
 const MaximumSplittableBytes = 4 * 1024 * 1024
 const ParsedDiffConfiguration: ReadonlyArray<string> = [
@@ -94,7 +99,8 @@ const completedCleanups = new WeakSet<IAssistedCommitCleanupToken>()
  * Active capture, validation, execution and concurrent disposal reject as busy.
  */
 export async function retryAssistedCommitCleanup(
-  token: IAssistedCommitCleanupToken
+  token: IAssistedCommitCleanupToken,
+  options: IAssistedCommitOperationOptions = {}
 ): Promise<void> {
   const cleanup = snapshotCleanups.get(token)
   if (cleanup === undefined) {
@@ -121,6 +127,7 @@ export async function retryAssistedCommitCleanup(
   if (data !== undefined) {
     data.phase = 'disposing'
   }
+  notifyAssistedCommitRecovery(options, 'started')
   try {
     let current: Stats | undefined
     try {
@@ -149,7 +156,9 @@ export async function retryAssistedCommitCleanup(
     }
     snapshotCleanups.delete(token)
     completedCleanups.add(token)
+    notifyAssistedCommitRecovery(options, 'succeeded')
   } catch (cause) {
+    notifyAssistedCommitRecovery(options, 'failed')
     if (data !== undefined) {
       data.phase = 'captured'
     }
@@ -456,7 +465,8 @@ export async function captureAssistedCommitSnapshot(
   input: ICopilotAssistedCommitRequest,
   options: IAssistedCommitOperationOptions = {}
 ): Promise<IAssistedCommitSnapshot> {
-  const incomingAttributeSource = process.env.GIT_ATTR_SOURCE
+  const incomingAttributeSource = (getLocalGitEnvironment() ?? process.env)
+    .GIT_ATTR_SOURCE
   checkAssistedCommitCancellation(options.signal)
   const request = cloneRequest(input)
   validateSelectionPaths(request)
@@ -634,6 +644,8 @@ export async function captureAssistedCommitSnapshot(
     )
     const files: IFrozenFile[] = []
     const changes: IAssistedCommitChange[] = []
+    let nextChangeIndex = 0
+    const nextChangeId = () => `c${++nextChangeIndex}`
     const scratchIndex = join(temporaryDirectory, 'capture-index')
     const fileMode = await privateGit(
       context,
@@ -1005,12 +1017,12 @@ export async function captureAssistedCommitSnapshot(
         selected?.mode === '120000' ||
         !text ||
         (selectedDiff.parsed?.hunks.length ?? 0) === 0
-      const atomicId = atomic ? randomUUID() : null
+      const atomicId = atomic ? nextChangeId() : null
       const hunks =
         atomic || selectedDiff.parsed === null
           ? []
           : selectedDiff.parsed.hunks.map(hunk => {
-              const id = randomUUID()
+              const id = nextChangeId()
               const start =
                 hunk.header.oldLineCount === 0
                   ? hunk.header.oldStartLine
@@ -1024,21 +1036,35 @@ export async function captureAssistedCommitSnapshot(
                   )
                   .map(lineBytes)
               )
-              const hunkText = hunk.lines
-                .map(
-                  line =>
-                    `${line.text}\n${
-                      line.noTrailingNewLine
-                        ? '\\ No newline at end of file\n'
-                        : ''
-                    }`
-                )
-                .join('')
+              const frozenLines: FrozenHunkLine[] = []
+              let changedLineCount = 0
+              const rawLines: string[] = []
+              for (const line of hunk.lines) {
+                const suffix = line.noTrailingNewLine
+                  ? '\n\\ No newline at end of file\n'
+                  : '\n'
+                rawLines.push(`${line.text}${suffix}`)
+                if (line.type === DiffLineType.Context) {
+                  frozenLines.push({ type: 'context', bytes: lineBytes(line) })
+                } else if (
+                  line.type === DiffLineType.Add ||
+                  line.type === DiffLineType.Delete
+                ) {
+                  changedLineCount++
+                  frozenLines.push({
+                    type: line.type === DiffLineType.Add ? 'add' : 'delete',
+                    bytes: lineBytes(line),
+                    changeLineIndex: changedLineCount,
+                  })
+                }
+              }
+              const hunkText = rawLines.join('')
               changes.push(
                 Object.freeze({
                   id,
                   kind: 'text-hunk',
                   path: file.path,
+                  changedLineCount,
                   diff: `${selectedDiff.parsed?.header ?? ''}\n${hunkText}`,
                 })
               )
@@ -1047,6 +1073,8 @@ export async function captureAssistedCommitSnapshot(
                 start,
                 end: start + hunk.header.oldLineCount,
                 replacement,
+                changedLineCount,
+                lines: Object.freeze(frozenLines),
               }
             })
       if (atomicId !== null) {
@@ -1109,7 +1137,7 @@ export async function captureAssistedCommitSnapshot(
   } catch (error) {
     cleanup.capturing = false
     try {
-      await retryAssistedCommitCleanup(cleanupToken)
+      await retryAssistedCommitCleanup(cleanupToken, options)
     } catch (cleanupError) {
       throw new AssistedCommitError(
         'cleanup-failed',
@@ -1126,7 +1154,8 @@ export async function captureAssistedCommitSnapshot(
 
 /** Dispose a snapshot's private metadata and indices. Safe to call twice. */
 export async function disposeAssistedCommitSnapshot(
-  snapshot: IAssistedCommitSnapshot
+  snapshot: IAssistedCommitSnapshot,
+  options: IAssistedCommitOperationOptions = {}
 ): Promise<void> {
   const data = snapshots.get(snapshot)
   if (data === undefined) {
@@ -1138,7 +1167,7 @@ export async function disposeAssistedCommitSnapshot(
       'Snapshot was not captured by Desktop'
     )
   }
-  await retryAssistedCommitCleanup(data.cleanupToken)
+  await retryAssistedCommitCleanup(data.cleanupToken, options)
 }
 
 /**
@@ -1167,7 +1196,10 @@ export async function withAssistedCommitSnapshot<T>(
     throw error
   } finally {
     try {
-      await disposeAssistedCommitSnapshot(snapshot)
+      await disposeAssistedCommitSnapshot(
+        snapshot,
+        operationFailed ? options : {}
+      )
     } catch (cleanup) {
       const recovery =
         operationError instanceof AssistedCommitError

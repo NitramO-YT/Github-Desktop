@@ -37,6 +37,20 @@ function enableBetaFeatures(): boolean {
 }
 
 /**
+ * Enable a feature for beta and development builds, or when preview features
+ * are enabled, without checking the account flag.
+ *
+ * Otherwise, including in production and test release-channel builds, the
+ * account must have the given remote flag.
+ */
+function enableProductionWithRemoteFlag(
+  account: Account,
+  flag: string
+): boolean {
+  return enableBetaFeatures() || (account.features ?? []).includes(flag)
+}
+
+/**
  * Should the app show menu items that are used for testing various parts of the
  * UI
  *
@@ -90,34 +104,19 @@ export function enableImagePreviewsForDDSFiles(): boolean {
   return enableBetaFeatures()
 }
 
-export const enableCustomIntegration = () => true
-
-export const enableResizingToolbarButtons = () => true
-
 /**
  * Should we offer the Copilot-assisted commit mode, where Copilot splits the
  * selected changes into commits and writes their messages?
  *
- * Enabled in development/preview or through the account rollout.
+ * Production and test release-channel builds require the remote
+ * `desktop_copilot_assisted_commits` flag. Beta and development builds and
+ * builds with preview features enabled do not.
  */
 export const enableCopilotAssistedCommit = (account: Account) =>
-  enableDevelopmentFeatures() ||
-  (account.features ?? []).includes('desktop_copilot_assisted_commits')
+  enableProductionWithRemoteFlag(account, 'desktop_copilot_assisted_commits')
 
 export function enableAccessibleListToolTips(): boolean {
   return enableBetaFeatures()
 }
 
-export const enableHooksEnvironment = () => true
-
 export const enableHooksByDefault = enableBetaFeatures
-
-export const enableFormattingPreferences = () => true
-
-/** Should the app enable worktree support? */
-export const enableWorktreeSupport = () => true
-
-/** Should stats be sent to the new telemetry endpoint? */
-export function enableNewStatsEndpoint(): boolean {
-  return true
-}

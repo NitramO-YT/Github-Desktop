@@ -74,15 +74,62 @@ export class AssistedCommitContext {
     }
   }
 
-  /** Eligibility is presentation/admission data, never transaction authority. */
-  public async isAvailable(repository: Repository): Promise<boolean> {
+  private isAccountEligible(repository: Repository): boolean {
     const { account } = this.getIntent(repository)
     return (
       account !== undefined &&
       account.token.length > 0 &&
-      account.copilotLicenseType !== CopilotLicenseTypeNoAccess &&
-      (await this.copilot.isAssistedCommitRuntimeAvailable())
+      account.copilotLicenseType !== CopilotLicenseTypeNoAccess
     )
+  }
+
+  /** Eligibility is presentation/admission data, never transaction authority. */
+  public async isAvailable(repository: Repository): Promise<boolean> {
+    if (!this.isAccountEligible(repository)) {
+      return false
+    }
+    const runtimeAvailable =
+      await this.copilot.isAssistedCommitRuntimeAvailable()
+    return runtimeAvailable && this.isAccountEligible(repository)
+  }
+
+  /**
+   * Recompute cached assisted-commit availability for repositories whose
+   * account eligibility may have changed (for example after account refresh,
+   * sign-in/sign-out, or repository account reassignment).
+   */
+  public async refreshAvailability(
+    repositories: ReadonlyArray<Repository>
+  ): Promise<void> {
+    const cached = repositories.filter(repo => this.state.cache.has(repo))
+    if (cached.length === 0) {
+      return
+    }
+
+    const needsRuntimeCheck = cached.some(repo => this.isAccountEligible(repo))
+    const runtimeAvailable = needsRuntimeCheck
+      ? await this.copilot.isAssistedCommitRuntimeAvailable()
+      : false
+
+    let changed = false
+    for (const repo of cached) {
+      if (!this.state.cache.has(repo)) {
+        continue
+      }
+      const next = runtimeAvailable && this.isAccountEligible(repo)
+      if (
+        this.state.cache.get(repo).changesState.assistedCommitAvailable !== next
+      ) {
+        this.state.cache.updateChangesState(repo, () => ({
+          assistedCommitAvailable: next,
+        }))
+        changed = true
+      }
+    }
+
+    if (changed) {
+      this.state.events.changed()
+    }
   }
 
   /** Revalidate account session, provider revision and cooperative cancellation. */
@@ -192,6 +239,12 @@ export class AssistedCommitContext {
       signOffCommits: state.signOffCommits,
       allowEmptyCommit: state.allowEmptyCommit,
     }
+    const headChanged =
+      !tipEquals(state.branchesState.tip, run.initialState.branchesState.tip) ||
+      !assistedCommitHeadMatches(
+        run.initialState.branchesState.tip,
+        state.branchesState.tip
+      )
     if (
       state.changesState.commitMode !== 'copilot' ||
       run.repository.isTutorialRepository ||
@@ -204,15 +257,12 @@ export class AssistedCommitContext {
         JSON.stringify(run.initialState.changesState.coAuthors) ||
       state.changesState.showCoAuthoredBy !==
         run.initialState.changesState.showCoAuthoredBy ||
-      !tipEquals(state.branchesState.tip, run.initialState.branchesState.tip) ||
-      !assistedCommitHeadMatches(
-        run.initialState.branchesState.tip,
-        state.branchesState.tip
-      )
+      headChanged
     ) {
       throw new AssistedCommitError(
         'selection-changed',
-        'The selected changes or commit options changed. Review your selection and try again.'
+        'The selected changes or commit options changed. Review your selection and try again.',
+        { diagnostic: headChanged ? 'repository-changed' : undefined }
       )
     }
     if (run.request.files.length === 0 && !run.request.allowEmptyCommit) {
